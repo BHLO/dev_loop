@@ -48,7 +48,7 @@ import acceptance  # noqa: E402  验收标准 / 最优解论证 / 约束对账
 import report as report_mod
 import diagram as diagram_mod  # noqa: E402  Markdown → HTML 报告
 
-VERSION = "1.17.1"
+VERSION = "1.17.2"
 STATE_DIR = ".devloop"
 MAX_FILE_BYTES = 1_200_000
 MAX_FILES = 60000
