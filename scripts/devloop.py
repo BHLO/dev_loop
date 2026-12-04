@@ -44,10 +44,11 @@ if str(_HERE) not in sys.path:
 import astindex  # noqa: E402  符号索引与盲区检测
 import quality as quality_mod  # noqa: E402  实现质量扫描
 import ui_check  # noqa: E402  业务前端 UI 检查
+import acceptance  # noqa: E402  验收标准 / 最优解论证 / 约束对账
 import report as report_mod
 import diagram as diagram_mod  # noqa: E402  Markdown → HTML 报告
 
-VERSION = "1.16.0"
+VERSION = "1.17.0"
 STATE_DIR = ".devloop"
 MAX_FILE_BYTES = 1_200_000
 MAX_FILES = 60000
@@ -1307,6 +1308,14 @@ def cmd_verify(args) -> int:
     if summary["failures"]:
         md += ["### 失败详情", ""] + [f"- `{f}`" for f in summary["failures"]] + [""]
 
+    skipped = summary.get("skipped", 0)
+    md += ["## 本次未覆盖", "",
+           f"- 跳过的用例：{skipped} 个" + ("（跑一次 `pytest -rs` / `jest --listTests` 把名字列出来）"
+                                          if skipped else "（无）"),
+           "- 自动化覆盖不到的类型：e2e / 真机 / 并发 / 迁移回滚 / 权限组合——"
+           "这次没做的逐条写「为什么不做、怎么补」",
+           "- 全绿不等于全覆盖：上面的自测清单里带 □ 的项，都还没有人跑过", ""]
+
     md += ["## 建议用户自测清单", "",
            "| ✓ | 场景 | 怎么测 | 涉及文件 |", "|---|---|---|---|"]
     for row in checklist:
@@ -1395,6 +1404,37 @@ def cmd_commit(args) -> int:
     root = Path(args.root).resolve()
     out_dir = ensure_state_dir(root)
 
+    # 有完整验收链（S0 + S2 都登记过）时，提交前先看 AC 闭环没有：
+    # 未通过且用户没明确接受，就不该生成清单——否则「没做完」会被打包成一次提交
+    gates = load_gates(root)
+    s0_text = stage_doc_text(root, gates, "S0")
+    s2_text = stage_doc_text(root, gates, "S2")
+    verdicts: dict = {}
+    accepted: set[str] = set()
+    if s0_text and s2_text:
+        _, info = acceptance.check_s2(s2_text, s0_text, root)
+        verdicts = info.get("verdicts", {})
+        accepted = accepted_from_note((gates.get("S2") or {}).get("note", ""))
+        blocked = acceptance.check_s7(verdicts, accepted)
+        if blocked:
+            print("验收还没闭环，不生成提交清单：")
+            for item in blocked:
+                print(f"  - {item}")
+            print("  修完重跑 S2；或在 S2 确认时明确接受该条（例如「AC4 我自己测」）。")
+            return 2
+        if args.apply and not (getattr(args, "rollback", "") or "").strip():
+            print("--apply 需要 --rollback：有验收链的提交必须写清出问题怎么退回去。")
+            print("  例：--rollback \"revert 本提交；迁移 0031 执行 DOWN\"")
+            return 2
+
+    # 有 S0 就说明走了这条链：S2 没确认/没跳过，不许直接出提交清单
+    if (gates.get("S0") or {}).get("status") == "approved" and \
+            (gates.get("S2") or {}).get("status") not in ("approved", "skipped"):
+        print("S2（实现与验收）还没确认，不生成提交清单。")
+        print("  先跑 verify → 登记 S2 → 用户在 S2 门确认；本轮不改代码就 "
+              "gate --stage S2 --skip --note \"原因\"。")
+        return 2
+
     entries = git_status_entries(root)
     if not entries:
         print("工作区干净，没有可提交的改动。")
@@ -1476,6 +1516,30 @@ def cmd_commit(args) -> int:
     else:
         md += ["## 敏感文件提醒", "", "无。", ""]
 
+    if verdicts:
+        passed = [a for a, v in verdicts.items() if v == "通过"]
+        failed = [a for a, v in verdicts.items() if v == "未通过"]
+        unverified = [a for a, v in verdicts.items() if v == "未验"]
+        md += ["## 验收结论", "",
+               f"- AC {len(verdicts)} 条：通过 {len(passed)} / 未通过 {len(failed)} / 未验 {len(unverified)}", ""]
+        for aid in sorted(verdicts):
+            md.append(f"- {aid}：{verdicts[aid]}")
+        if accepted:
+            md += ["", f"- 用户明确接受：{'、'.join(sorted(accepted))}（提交后仍需跟进）"]
+        md.append("")
+
+    if s0_text:
+        hard = [c for c in acceptance.constraints(s0_text) if c["type"] in acceptance.HARD_TYPES]
+        if hard:
+            md += ["## S0 硬约束遵守结论", "", "| 约束 | 类型 | 内容 | 核对方式 |", "|---|---|---|---|"]
+            for c in hard:
+                how = f"自动（锚点 `{c['anchor']}`）" if c["anchor"].strip() else "人工核对（无锚点）"
+                md.append(f"| {c['id']} | {c['type']} | {c['text'][:28]} | {how} |")
+            md.append("")
+
+    md += ["## 回滚方式", "",
+           (getattr(args, "rollback", "") or "（未填：代码 revert / 开关 / 迁移 DOWN / 补偿脚本）"), ""]
+
     md += ["## 建议提交信息", "", "```", args.message or "（待填写）", "```", ""]
 
     md += ["## 是否重大改动", ""]
@@ -1490,6 +1554,8 @@ def cmd_commit(args) -> int:
            "- [ ] 提交信息描述准确",
            "- [ ] 验证已通过（`.devloop/验证报告.md`）",
            "- [ ] 敏感文件已获授权",
+           "- [ ] 验收结论已告知（通过 / 未通过 / 未验，未验项怎么跟进）",
+           "- [ ] 回滚方式已告知",
            "- [ ] 重大改动已打标签" if major_reasons else "", ""]
 
     # 只有"生成清单"这一趟才写文件；--apply 那一趟必须读到上一趟留下的清单，
@@ -1839,7 +1905,7 @@ REQUIRED_SECTIONS = {
            ("问答表", ("问答", "追问"), {"min_items": 4}),
            ("验收标准", ("验收标准", "验收"), {"min_items": 1}),
            ("待定与假设", ("待定", "假设", "未知"), {})],
-    "S1": [("技术路线", ("技术路线", "方案选型", "选型对比"), {"min_items": 2}),
+    "S1": [("技术路线", ("技术路线", "方案选型", "选型对比", "候选对比"), {"min_items": 2}),
            ("实现流程", ("实现流程", "执行步骤", "实施步骤"), {"min_items": 1}),
            ("架构图", ("架构图",), {"must_contain": "```mermaid"}),
            ("改造清单", ("改造清单",), {"min_items": 1}),
@@ -1848,14 +1914,19 @@ REQUIRED_SECTIONS = {
            ("实现约束", ("实现约束", "编码约束", "质量要求"), {})],
     "S2": [("验收标准与测试映射", ("映射",), {"min_items": 1}),
            ("测试结果", ("测试结果", "全量测试", "验证结果"), {}),
-           ("回访确认", ("回访", "满足"), {})],
+           ("用户验收单", ("验收单",), {"min_items": 1})],
     "S3": [("漏改判定", ("漏改",), {}),
            ("越界判定", ("越界",), {}),
            ("实现质量", ("实现质量", "质量",), {})],
-    "S4": [("文档判定", ("文档", "新建", "更新", "不改"), {"min_items": 1})],
-    "S5": [("问题清单", ("健康", "问题", "P0", "P1"), {})],
+    # 不能用「文档」做关键词：H1 就是「S4 文档同步」，会先命中标题导致小节判空
+    "S4": [("文档判定", ("文档判定", "逐文档判定", "文档清单"), {"min_items": 1})],
+    # 不能用「健康」做关键词：H1 标题就是「S5 健康检查」，会先命中标题导致小节判空
+    "S5": [("问题清单", ("问题", "P0", "P1"), {}),
+           ("五维结论", ("五维",), {})],
     "S6": [("根因", ("根因",), {}),
-           ("修复方案", ("修复",), {})],
+           ("修复方案", ("修复",), {}),
+           ("遗留风险", ("遗留风险",), {}),
+           ("未验证项", ("未验证",), {})],
     "S7": [("提交清单", ("提交",), {})],
 }
 
@@ -2116,11 +2187,8 @@ def check_tdd(text: str) -> list[str]:
         if g_col is not None and _blank(cell(g_col)):
             problems.append(f"{tag}：缺绿色证据（实现后跑通的输出）")
 
-    # 回访确认要真的有一条记录：光把「去问用户」这句说明留着不算
-    back = section_body(text, ("回访", "满足"))
-    if count_items(back) < 1 or not any(k in back for k in
-                                        ("确认", "满足", "同意", "打回", "「", "用户")):
-        problems.append("回访确认：没有记录用户对「实现是否满足需求」的答复")
+    # 逐条回访已取消：用户不会配合回答八次。改由《用户验收单》承载，
+    # 用户在 S2 阶段门统一确认一次（见 acceptance.check_s2）。
     return problems
 
 
@@ -2133,7 +2201,7 @@ def check_tdd(text: str) -> list[str]:
 LOW_INFO_NOTES = {
     "继续", "继续吧", "继续做", "继续执行", "继续推进", "接着", "接着做", "接着干",
     "往下", "往下走", "下一步", "下一步吧", "走下去", "go", "next", "continue", "resume",
-    "嗯", "嗯嗯", "唔", "呃",
+    "嗯", "嗯嗯", "唔", "呃", "行", "行吧", "好吧", "好", "ok", "okay",
 }
 
 
@@ -2457,6 +2525,158 @@ def gate_sig(files: list[str], doc: Path | None) -> str:
     return hashlib.sha1(body.encode("utf-8")).hexdigest()[:16]
 
 
+def approve_token(signature: str, note: str, at: str) -> str:
+    """确认凭证：把「哪个签名 + 谁的原话 + 什么时候」压成一个短指纹。
+
+    本地文件终究能被改，这一层只是把「顺手把 pending 改成 approved」的成本抬高：
+    必须同时伪造签名、原话、时间和凭证，而不是改一个字段。
+    """
+    return hashlib.sha1(f"{signature}|{note}|{at}|approved".encode("utf-8")).hexdigest()[:16]
+
+
+def stage_doc_text(root: Path, gates: dict, stage: str) -> str:
+    """读某阶段已登记的报告全文；没登记过就是空串。"""
+    g = gates.get(stage) or {}
+    doc = g.get("doc") or ""
+    if not doc:
+        return ""
+    p = root / doc
+    return read_text(p, limit=1_000_000) if p.exists() else ""
+
+
+def prev_doc_text(root: Path, gates: dict, stage: str) -> str:
+    """上一版报告：优先读历史版本快照。
+
+    报告文件本身在重新登记时已经被覆盖，直接读它会拿到新内容，
+    约束降级就永远查不出来。
+    """
+    g = gates.get(stage) or {}
+    rev = int(g.get("revision", 0) or 0)
+    if rev:
+        snap = ensure_state_dir(root) / "历史版本" / f"{stage}-v{rev}.md"
+        if snap.exists():
+            return read_text(snap, limit=1_000_000)
+    return ""
+
+
+def accepted_from_note(note: str) -> set[str]:
+    """从 S2 的确认原话里读出「哪几条 AC 用户明确接受」。
+
+    只认带接受语义的句子里的 AC 编号：用户在确认单上写
+    「AC4 我自己测，其余通过」，AC4 才算接受未验。
+    """
+    out = set()
+    for seg in re.split(r"[。；;\n]", note or ""):
+        # 「不接受 AC1」不是接受：否定词优先判
+        if re.search(r"不接受|未接受|不认可|不算|别接受|先别|不通过", seg):
+            continue
+        if re.search(r"接受|自己测|我测|我来测|不用管|可以不验", seg):
+            out |= set(re.findall(r"AC\d+", seg))
+    return out
+
+
+HEALTH_DIMS = ("正确性", "安全", "性能", "可维护", "架构")
+
+
+def check_health_dims(text: str) -> list[str]:
+    """S5 的五维结论：每维都要有结论，整节写「无」等于没查。"""
+    body = section_body(text, ("五维",))
+    if not body.strip():
+        return ["五维结论：正确性 / 安全 / 性能 / 可维护性 / 架构，每维一行结论与依据"]
+    missing = [d for d in HEALTH_DIMS if d not in body]
+    if missing:
+        return [f"五维结论缺 {'、'.join(missing)}——没查的维度要写「未涉及」并给依据"]
+    return []
+
+
+def evaluate_stage(stage: str, text: str, files: list[str], root: Path, gates: dict,
+                   *, note: str = "", user_said: str = "") -> list[str]:
+    """一个阶段「够不够格」的全部判据：内容、证据、约束、前序。
+
+    `gate` 与 `check` 共用这一份——两处各写一套，迟早出现「check 说达标、gate 拒收」。
+    只做只读检查，不写盘、不改状态。
+    """
+    out_dir = ensure_state_dir(root)
+    problems = check_doc_sections(stage, text)
+    s0_text = stage_doc_text(root, gates, "S0")
+    authorized = f"{note}\n{user_said}"
+
+    if stage == "S0":
+        problems += check_clarify(text)
+        problems += acceptance.check_s0(text, prev_doc_text(root, gates, "S0"), authorized)
+        baseline_path = out_dir / "约束基线.json"
+        if baseline_path.exists():
+            try:
+                baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+            except Exception:
+                baseline = {}
+            problems += acceptance.check_constraint_immutability(text, baseline, authorized)
+    elif stage == "S1":
+        if not (out_dir / "约束基线.json").exists():
+            problems.append("S0 的约束还没被用户确认过（缺约束基线）：让用户确认 S0 后再做方案")
+        if not s0_text:
+            problems.append("S1 需要 S0 已确认的验收标准与约束清单：先完成并确认 S0")
+        else:
+            problems += acceptance.check_s1(text, s0_text, root)
+        if needs_contract(files):
+            problems += check_contract(text)
+        if has_frontend(files):
+            problems += check_ui_plan(text)
+    elif stage == "S2":
+        problems += check_tdd(text)
+        if not s0_text:
+            problems.append("S2 需要 S0 的验收标准：先完成并确认 S0")
+        else:
+            probs, _ = acceptance.check_s2(text, s0_text, root)
+            problems += probs
+        if has_frontend(files):
+            problems += check_ui_selfcheck(text, root)
+        if re.search(r"[\w./-]+\.(?:py|ts|js|java|go)[^|]*::", text):
+            verify_path = out_dir / "验证报告.md"
+            if not verify_path.exists():
+                problems.append("验收单用了自动化测试，但没有验证报告：先跑 `verify --cmd \"...\"`")
+            elif "结论：**通过**" not in read_text(verify_path):
+                problems.append("验证报告不是通过状态：测试没跑过或没过，不能登记 S2")
+        plan_file = root / STATE_DIR / "S2-并行方案.json"
+        if plan_file.exists():
+            try:
+                plan = json.loads(plan_file.read_text(encoding="utf-8"))
+            except Exception:
+                plan = {}
+            problems += check_receipts(root, plan)
+    elif stage == "S3":
+        if not s0_text:
+            problems.append("S3 需要 S0 的硬约束清单：先完成并确认 S0")
+        else:
+            probs, notes = acceptance.check_s3(text, s0_text, files)
+            problems += probs
+            for item in notes:
+                print(f"  需人工核对：{item}")
+    elif stage == "S5":
+        problems += check_health_dims(text)
+    elif stage == "S6":
+        for label, keys in (("遗留风险", ("遗留风险",)), ("未验证项", ("未验证",))):
+            if not acceptance.filled(section_body(text, keys)):
+                problems.append(f"{label}：还没写（占位符不算）——修完不等于没有残余风险")
+    elif stage == "S7":
+        s2_text = stage_doc_text(root, gates, "S2")
+        if s0_text and s2_text:
+            _, info = acceptance.check_s2(s2_text, s0_text, root)
+            accepted = accepted_from_note((gates.get("S2") or {}).get("note", ""))
+            problems += acceptance.check_s7(info.get("verdicts", {}), accepted)
+        else:
+            problems.append("S7 需要 S0 的验收标准与 S2 的验收单：先完成并确认这两阶段")
+
+    # 阶段顺序放在内容检查之后：先告诉他报告哪里不合格，再提醒链没接上
+    prev_stage = PREV_STAGE.get(stage)
+    if prev_stage:
+        pg = gates.get(prev_stage) or {}
+        if pg.get("status") not in ("approved", "skipped"):
+            problems.append(f"前置阶段 {prev_stage}（{STAGE_TITLE[prev_stage]}）还没确认："
+                            f"当前「{pg.get('status') or '未登记'}」，先把 {prev_stage} 走完")
+    return problems
+
+
 def cmd_gate(args) -> int:
     """阶段确认门：每个阶段产出清单 → 用户过目 → 批准 → 才能进下一阶段。"""
     root = Path(args.root).resolve()
@@ -2483,7 +2703,10 @@ def cmd_gate(args) -> int:
                 md.append(f"| {st} | {STAGE_TITLE[st]} | — | 未登记 | — | — |")
                 continue
             rev = f"v{g.get('revision', 1)}" if g.get("doc") else "—"
-            md.append(f"| {st} | {STAGE_TITLE[st]} | {rev} | {names.get(g.get('status'), '?')} | "
+            state = names.get(g.get("status"), "?")
+            if g.get("stale"):
+                state += "（上游已变更）"
+            md.append(f"| {st} | {STAGE_TITLE[st]} | {rev} | {state} | "
                       f"{g.get('at', '')} | {g.get('note', '') or '—'} |")
         md += ["", "> 待确认的阶段，agent 必须停下等用户点头；不许自行推进。", ""]
         (out_dir / "确认状态.md").write_text("\n".join(md), encoding="utf-8")
@@ -2558,6 +2781,16 @@ def cmd_gate(args) -> int:
             print(f"{'--approve' if args.approve else '--skip'} 必须带 --note：写用户的原话，"
                   f"例如 \"可以，按这个来\" 或 \"这次不涉及文档\"。")
             return 2
+        if stage == "S0" and args.approve and note_is_thin(args.note):
+            print(f"S0 没有真正确认：「{args.note.strip()}」只表示往下走，不表示看过这份报告。")
+            print("  请让用户对「验收标准 + 约束 K1–Kn」说一句具体的话，再确认。")
+            return 4
+        if stage == "S0" and args.approve and not re.search(r"约束|K\d+", args.note):
+            # 约束是用户的边界：确认原话必须覆盖它，不能只对验收标准点头
+            print("S0 的确认要覆盖约束：原话里请提到「约束」或具体 K 编号。")
+            print("  例：--note \"验收标准和约束 K1–K4 都确认，按这个来\"")
+            print("  这些约束确认后就不能改了，除非再明确要求。")
+            return 2
         # 「继续」不是确认。会话中断后回来说一句「继续」，如果直接记成批准，
         # 就等于用户没看报告也进了下一阶段——必须先重放报告、问到一句有内容的话。
         if note_is_thin(args.note):
@@ -2581,6 +2814,14 @@ def cmd_gate(args) -> int:
         g["status"] = "approved" if args.approve else "skipped"
         g["at"] = now()
         g["note"] = args.note.strip()
+        if args.approve:
+            g["approve_token"] = approve_token(now_sig, g["note"], g["at"])
+            if stage == "S0":
+                doc = root / g["doc"]
+                if doc.exists():
+                    # 用户点头的这一版约束就是边界：之后任何改动都要用户重新开口
+                    write_json(out_dir / "约束基线.json",
+                               acceptance.constraint_baseline(read_text(doc, limit=1_000_000)))
         gates[stage] = g
         write_gates(root, gates)
         rep = refresh_reports(root, stage)
@@ -2616,28 +2857,15 @@ def cmd_gate(args) -> int:
         return 2
 
     text = read_text(doc_path, limit=1_000_000)
-    missing = check_doc_sections(stage, text)
-    # S0 与 S2 光有小节不够：一个要真问过并拿到答案，一个要真走过红绿
-    if stage == "S0":
-        missing += check_clarify(text)
-    elif stage == "S1":
-        # 跨端改动：方案里没定接口，就等于让两边各猜一遍
-        if needs_contract(files):
-            missing += check_contract(text)
-        # 改前端：没有界面方案，"好看"就全靠实现时临场发挥
-        if has_frontend(files):
-            missing += check_ui_plan(text)
-    elif stage == "S2":
-        missing += check_tdd(text)
-        if has_frontend(files):
-            missing += check_ui_selfcheck(text, root)
-        plan_file = root / STATE_DIR / "S2-并行方案.json"
-        if plan_file.exists():
-            try:
-                plan = json.loads(plan_file.read_text(encoding="utf-8"))
-            except Exception:
-                plan = {}
-            missing += check_receipts(root, plan)
+    missing = evaluate_stage(stage, text, files, root, gates,
+                            note=(gates.get(stage, {}).get('revisions') or [{}])[-1].get('note', ''),
+                            user_said=getattr(args, 'user_said', ''))
+    if stage == "S1" and stage_doc_text(root, gates, "S0"):
+        dims = acceptance.agent_dimensions(text)
+        if dims:
+            print(f"  确认时要点名：{'、'.join(dims)} 是 agent 自拟维度（S0 未提），"
+                  "用户点头前不许当成既定标准")
+
     if missing:
         print(f"{stage} 报告不达要求，不予登记：")
         for item in missing:
@@ -2645,6 +2873,18 @@ def cmd_gate(args) -> int:
         print(f"  报告：{rel(root, doc_path)}")
         print(f"  用户要过目的是 {stage} 的完整产出，不是几个空标题。补齐后再登记。")
         return 2
+
+    # 机器判不了的三件事，登记时点名让用户看（不拦，但必须说）
+    if stage == "S0":
+        cs = acceptance.constraints(text)
+        if cs:
+            print("  这些是用户的边界，确认后不可改（除非用户明确要求）：")
+            for c in cs:
+                print(f"    {c['id']} {c['type']}：{c['text'][:40]}（原话：{c['quote'][:30]}）")
+            if any(c["type"] in acceptance.SOFT_TYPES for c in cs):
+                print("    注意：偏好/建议 会被评分抵消，不是硬约束——如果用户说的是红线，现在改。")
+    elif stage == "S1":
+        print("  确认时请核对候选的「做法」：类别按名字判定，名字写「复用」不代表真的复用。")
 
     # ---- 版本与改动：报告每次变，就是新一版；没变就不虚增版本号
     prev = gates.get(stage) or {}
@@ -2682,7 +2922,15 @@ def cmd_gate(args) -> int:
         "at": now(), "status": "pending", "summary": args.summary or "",
         "files": sorted(files), "doc": rel(root, doc_path), "signature": signature,
         "note": "", "revision": rev, "doc_sha": cur_sha, "revisions": revisions,
+        "stale": False,
+        "user_said": (getattr(args, "user_said", "") or "").strip(),
     }
+    # 上游实质变了，下游已经签过的字就作废——否则改完约束还能拿旧签字去提交
+    if stage in ("S0", "S1") and not same_doc and prev_rev and prev_snap.exists():
+        old_text = read_text(prev_snap, limit=1_000_000)
+        for st in acceptance.stale_downstream(stage, old_text, text, gates, GATE_ORDER):
+            print(f"  {st} 的确认已作废：{stage} 的实质内容变了（约束/验收标准/方案），"
+                  "需要重新过目再确认")
     write_gates(root, gates)
 
     md = [f"# {stage} · {STAGE_TITLE[stage]}（第 {rev} 版 · 待用户确认）", "",
@@ -2739,7 +2987,8 @@ def cmd_gate(args) -> int:
     if revisions:
         print(f"  已记录你提过的 {len(revisions)} 条意见，报告里逐条对应。")
     if stage == "S1":
-        print("  贴之前自查：技术路线是否 ≥2 条、有没有写淘汰理由、架构图是否只画了本次改动相关部分。")
+        print("  贴之前自查：候选是否覆盖「扩展现有/新增抽象」、采纳的是否最高分、"
+              "硬约束是否逐条核对、风险是否给了回滚。")
     print(f"  下一步：把 {gates[stage]['doc']} 贴给用户，等他明确同意后再 gate --stage {stage} --approve --note ...")
     return 0
 
@@ -2967,11 +3216,11 @@ def cmd_check(args) -> int:
         return 2
 
     text = read_text(doc, limit=1_000_000)
-    problems = check_doc_sections(stage, text)
-    if stage == "S0":
-        problems += check_clarify(text)
-    elif stage == "S2":
-        problems += check_tdd(text)
+    gates = load_gates(root)
+    files = changed_files_now(root, "HEAD") or (gates.get("S1", {}) or {}).get("files", [])
+    problems = evaluate_stage(stage, text, files, root, gates,
+                            note=(gates.get(stage, {}).get("revisions") or [{}])[-1].get("note", ""),
+                            user_said=getattr(args, "user_said", "") or "")
 
     if not problems:
         print(f"{stage}（{STAGE_TITLE[stage]}）报告达标，可以 gate 登记。")
@@ -3554,6 +3803,14 @@ def cmd_state(args) -> int:
                 print(f"不能进入 {args.set}：{st} 的状态异常（{g.get('status')}）。")
                 return 3
 
+            if g.get("status") == "approved":
+                want = approve_token(g.get("signature", ""), g.get("note", ""), g.get("at", ""))
+                if want != g.get("approve_token"):
+                    print(f"不能进入 {args.set}：{st}（{STAGE_TITLE[st]}）的确认凭证对不上。")
+                    print("  确认记录可能被手改过（或来自旧版本）。重新让用户确认一次：")
+                    print(f"  gate --stage {st} --approve --note \"用户原话\"")
+                    return 3
+
             # 用户确认之后报告又被改过——他看过的那版已经不是现在这版，必须重新确认
             if g.get("status") == "approved" and g.get("doc"):
                 doc = root / g["doc"]
@@ -3853,6 +4110,45 @@ def _compose_s2(root: Path, out_dir: Path, base: str) -> tuple[str, list[str]]:
             u_body = "\n".join(l for l in ui_md.splitlines() if not l.startswith("# ")).strip()
         parts += ["## 业务 UI", "", _demote_md(u_body) or "无", ""]
 
+    # 这两节由脚本先给出「事实基线」，agent 再补充判断：
+    # 全留「（待填）」等于没写，全自动编又成了走过场。
+    gates = load_gates(root)
+    s1_text = stage_doc_text(root, gates, "S1")
+    changed = changed_files_now(root, base)
+    planned = set()
+    _, rows = acceptance.table(acceptance.section(s1_text, "改造清单"))
+    for r in rows:
+        m = re.search(r"([\w./-]+\.\w{1,5})", acceptance.get(r, 1))
+        if m:
+            planned.add(m.group(1).replace("\\", "/"))
+    parts += ["## 与选定方案的一致性", "",
+              "> 最优只在 S1 选一次：实现时换了方案，只能回 S1 重选，不能在这里写「觉得更好」。",
+              "", "| 项 | S1 选定方案 | 实际实现 | 是否一致 | 处置 |", "|---|---|---|---|---|"]
+    for f in changed[:12]:
+        parts.append(f"| `{f}` | {'在改造清单内' if f in planned else '清单外'} | 已改动 | "
+                     f"{'是' if f in planned else '否'} | "
+                     f"{'—' if f in planned else '说明为什么多改，或回 S1 补清单'} |")
+    for f in sorted(planned - set(changed)):
+        parts.append(f"| `{f}` | 在改造清单内 | 未改动 | 否 | 补做，或回 S1 说明为何取消 |")
+    if not changed and not planned:
+        parts.append("| — | — | — | 是 | — |")
+    parts += ["", "> 文件级核对由脚本完成；结构 / 分层是否与方案一致，需人工确认。", ""]
+
+    verify_md = read_text(out_dir / "验证报告.md")
+    skip = re.search(r"跳过的用例：(\d+)", verify_md)
+    quality_md = read_text(out_dir / "实现质量.md")
+    p1 = len(re.findall(r"P1", quality_md))
+    p2 = len(re.findall(r"P2", quality_md))
+    parts += ["## 残余风险与未覆盖", ""]
+    if verify_md.strip():
+        parts.append(f"- 自动化：跳过用例 {skip.group(1) if skip else '未统计'} 个；"
+                     "e2e / 并发 / 迁移回滚 / 权限组合未自动覆盖，按需补测")
+    else:
+        parts.append("- 自动化：本轮没有验证报告，全量测试未运行——这是最大的未覆盖项")
+    parts.append(f"- 实现质量遗留：P1 {p1} 处、P2 {p2} 处，逐条处置见「实现质量」")
+    if gates.get("S5") is None:
+        parts.append("- 健康检查尚未做：存量代码的风险还没看，S5 会补")
+    parts.append("")
     return "\n".join(parts), []
 
 
@@ -3901,7 +4197,12 @@ def _extract_acs(text: str) -> list[str]:
             continue
         if s.startswith("|"):
             cells = [c.strip() for c in s.strip("|").split("|")]
-            if any(re.match(r"(?i)^ac\d+", c) for c in cells[:2]):
+            if not any(re.match(r"(?i)^ac\d+", c) for c in cells[:2]):
+                continue
+            # 四列格式（编号|场景|期望|反例）：抄期望，不要把编号抄进去
+            if len(cells) >= 4 and cells[0]:
+                out.append(cells[2])
+            else:
                 out.append(next((c for c in cells if c), s))
     return out
 
@@ -3948,9 +4249,17 @@ def _clarify_draft(round_name: str, langs: str, test_cmd: str) -> str:
         "## 问答表\n\n"
         "| 类别 | 问题 | 用户答案 | 对方案的影响 |\n|---|---|---|---|\n"
         f"{rows}\n\n"
+        "## 约束清单\n\n"
+        "> 从问答表的用户答案里拆出来，不许自己编。类型只能是：\n"
+        "> `禁止/必须/范围`（硬约束，一票否决，不进 S1 评分）或 `偏好/建议`（进评分维度）。\n"
+        "> 「锚点」写路径或符号的正则，S3 才能拿 diff 自动核对；业务类约束没锚点就写「人工核对」。\n\n"
+        "| 编号 | 类型 | 内容 | 用户原话 | 锚点 |\n|---|---|---|---|---|\n"
+        "| K1 |  |  |  |  |\n\n"
         "## 验收标准\n\n"
-        "> 逐条写成可测的句子（含数值或可观察结果），S2 会把每条映射到一个测试。\n"
-        "> 一条都没有就是没问清——`gate` 会拒收。\n\n"
+        "> 四列都要填。**反例**写「不满足时长什么样」——写不出反例，说明这条标准不可判定。\n"
+        "> 期望里必须有可观察值（数值/状态/字段/错误码），「正常」「能跑」一律拒收。\n\n"
+        "| 编号 | 场景 | 期望（可观察） | 反例（不满足时） |\n|---|---|---|---|\n"
+        "| AC1 |  |  |  |\n\n"
         "## 待定与假设\n\n"
         "> 还没定的、我先替你假设的，逐条列出来。没有就写「无」。\n\n"
         "## 弹窗记录\n\n"
@@ -3971,15 +4280,26 @@ def _tdd_draft(acs: list[str], base: str, files: list[str]) -> str:
         f"- 生成时间：{now()}\n- 对比基线：{base}\n\n"
         "## 验收标准与测试映射\n\n"
         "> 一张表管两件事：每条验收标准落到哪个测试、红绿两次的输出各是什么。\n"
-        "> 红色证据写「先写测试、还没实现时」的输出；绿色证据写「实现完再跑」的输出。\n\n"
+        "> 测试列必须是 `真实路径::用例名`（文件要存在）；红列写具体失败输出\n"
+        "> （如 `AssertionError: 期望 30 实际 100`），只写「失败」不算。\n"
+        "> 测试的断言里必须出现 AC 的期望值（=右边的值、错误码），否则这条只能标未验。\n\n"
         "| # | 验收标准 | 测试（文件::用例） | 先红（失败输出摘要） | 后绿（通过输出摘要） |\n"
         "|---|---|---|---|---|\n"
         f"{rows}\n\n"
         "## 改动文件\n\n" + file_list + "\n\n"
         "## 测试结果\n\n"
         "> 全量命令与结果（不是只跑新加的那几个）。\n\n"
-        "## 回访确认\n\n"
-        "> 实现完逐条问用户「这条满足了吗」，把他的原话记这里；不满足的打回重做。\n\n"
+        "## 用户验收单\n\n"
+        "> 每条 AC 都要上单，结论只有 通过 / 未通过 / 未验。\n"
+        "> 标「通过」必须有实测结果；未通过、未验必须写进下面那张表。\n"
+        "> 用户只在 S2 阶段门统一确认一次，不需要逐条回答。\n\n"
+        "| 改造点 | AC | 测试场景 | 期望 | 实测结果 | 证据 | 结论 |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| C1 | AC1 |  |  |  |  |  |\n\n"
+        "## 未通过与未验\n\n"
+        "> 有未通过/未验就必须填：原因、影响、处置（修复 / 用户手测 / 明确接受）。\n\n"
+        "| AC | 原因 | 影响 | 处置 |\n|---|---|---|---|\n"
+        "| — | — | — | — |\n\n"
         "## 豁免\n\n"
         "> 纯文档/配置/样式改动可以申请豁免，写清理由；S3 审计会复核这条豁免。\n"
     )
@@ -4079,15 +4399,17 @@ def cmd_stage(args) -> int:
         draft.write_text(
             "# S1 素材（脚本产出，待补方案）\n\n"
             f"- 生成时间：{now()}\n- 锚点文件：{len(files)} 个\n\n"
-            "> 下面只是**素材**。技术路线、实现流程、架构图、改造清单必须由你写，"
-            "`gate` 会拒绝只有素材的报告。\n\n"
+            "> 下面只是**素材**。评价维度、候选对比、约束核对、实现流程、架构图、"
+            "改造清单、成立条件、代价与风险必须由你写，`gate` 会拒绝只有素材的报告。\n\n"
             "## 影响面\n\n" + (manifest or "（空）") + "\n\n"
             "## 依赖图\n\n" + (graph_md or "（空）") + "\n\n"
             "## 静态盲区\n\n" + (blind_md or "（空）") + "\n",
             encoding="utf-8")
         report_mod.write_report(root, VERSION)
         print(f"\n素材 -> {draft}")
-        print("还需要你写：技术路线（≥2 条）、实现流程、架构图（mermaid）、改造清单（含理由）")
+        print("还需要你写：评价维度（≥3，权重合计 100%，用户来源 ≥60%）、候选对比（逐维打分带依据）、")
+        print("            约束核对（S0 硬约束逐条）、实现流程、架构图（mermaid）、改造清单（挂 AC/约束）、")
+        print("            最优解的成立条件、代价与风险（含回滚）")
         print(f"写完存成 {out_dir / 'S1-影响面与方案.md'}，再 gate --stage S1 --files ... --doc ...")
         return 0
 
@@ -4125,6 +4447,11 @@ def cmd_stage(args) -> int:
             "# S5 健康检查（脚本初稿）\n\n"
             f"- 生成时间：{now()}\n- 范围：{'本次改动 ' + str(len(files)) + ' 个文件' if files else '全仓'}\n\n"
             "## 健康指标\n\n" + (_demote_md(metrics_out) or "（metrics.py 没跑起来）") + "\n\n"
+            "## 五维结论\n\n"
+            "> 每个维度一行结论 + 依据；没涉及的写「未涉及」并说明为什么。\n\n"
+            "| 维度 | 结论 | 依据 |\n|---|---|---|\n"
+            "| 正确性 |  |  |\n| 安全 |  |  |\n| 性能 |  |  |\n"
+            "| 可维护性 |  |  |\n| 架构 |  |  |\n\n"
             "## 问题\n\n"
             "| 等级 | 文件:行 | 问题 | 影响 | 修复建议 |\n|---|---|---|---|---|\n"
             "| （待填） | | | | |\n\n"
@@ -4156,7 +4483,9 @@ def cmd_stage(args) -> int:
             "## 现象\n\n（报错原文、堆栈、时间、环境、触发操作、频率）\n\n"
             "## 栈帧映射\n\n" + (_demote_md(trace) or "（用 --log err.log 让脚本自动映射到文件:行）") + "\n\n"
             "## 根因\n\n（数据 / 逻辑 / 并发 / 环境 / 依赖，附证据链）\n\n"
-            "## 修复\n\n（最小改动 + 影响半径 + 回归项）\n",
+            "## 修复\n\n（按 S1 选定的方案修 + 影响半径 + 回归项；要换方案必须回 S1）\n\n"
+            "## 遗留风险\n\n（修完还剩什么没解决：什么条件下还会再犯、怎么发现）\n\n"
+            "## 未验证项\n\n（没测的路径、没法复现的场景，各写为什么不测、怎么补）\n",
             encoding="utf-8")
         rep = report_mod.write_report(root, VERSION)
         print(f"\n初稿 -> {doc}")
@@ -4301,6 +4630,8 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--tag", default="", help="提交后要打的标签，如 v1.3.0")
     c.add_argument("--push", action="store_true",
                    help="提交后推送到远程；需与 --apply 一起，且用户已确认")
+    c.add_argument("--rollback", default="",
+                   help="出问题怎么退回去（有验收链时 --apply 必填）")
     c.set_defaults(func=cmd_commit)
 
     g = sub.add_parser("gate", help="阶段确认门：登记 / 用户确认 / 标记不适用")
@@ -4313,6 +4644,8 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--revise", action="store_true",
                    help="用户提了意见：退回待确认，记下意见，改完重新登记")
     g.add_argument("--skip", action="store_true", help="本阶段不适用（也要给原话）")
+    g.add_argument("--user-said", default="",
+                   help="用户变更约束/标准的原话（登记时记录，作为授权依据）")
     g.add_argument("--note", default="", help="用户原话，确认或跳过时必填")
     g.add_argument("--show", action="store_true", help="查看各阶段确认状态")
     g.set_defaults(func=cmd_gate)

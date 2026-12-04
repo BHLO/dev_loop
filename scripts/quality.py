@@ -384,6 +384,81 @@ def _collapse_cli_output(hits: list[dict]) -> list[dict]:
     return rest
 
 
+
+
+# ------------------------------------------------------------------ 重复实现（DUP-01）
+
+DEF_RE = re.compile(
+    r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)"
+    r"|^\s*class\s+([A-Za-z_]\w*)"
+    r"|^\s*(?:export\s+)?(?:function|const)\s+([A-Za-z_]\w*)\s*[=(]")
+_PREFIX = re.compile(r"^(?:get|set|create|update|delete|remove|handle|build|make|do|"
+                     r"process|calc|compute|check|load|fetch|save)_", re.I)
+
+SKIP_DIRS = {".git", "node_modules", "dist", "build", "out", "target", ".venv", "venv",
+             "__pycache__", ".pytest_cache", ".mypy_cache", ".devloop", "vendor",
+             "coverage", "htmlcov", ".tox", ".next", ".nuxt", "site-packages"}
+
+
+def _norm(name: str) -> str:
+    return _PREFIX.sub("", name).lower()
+
+
+def scan_duplicate_symbols(added: dict, root: Path, limit: int = 1500) -> list[dict]:
+    """新增的函数/类与仓库里已有的高度相似 → 候选集可能漏了「扩展现有能力」。
+
+    只做提示（P1），不是判决：同名不同职责很常见，但至少要人看一眼。
+    限制扫描文件数，避免在大仓里变成全盘解析。
+    """
+    new = {}
+    for f, lines in added.items():
+        for lineno, text in lines:
+            m = DEF_RE.match(text)
+            if m:
+                name = next(g for g in m.groups() if g)
+                if len(name) >= 4:
+                    new[(f, name)] = lineno
+    if not new:
+        return []
+
+    changed = set(added)
+    existing: dict[str, str] = {}
+    seen = 0
+    exts = set(LANG_BY_EXT)
+    for p in root.rglob("*"):
+        if seen >= limit:
+            break
+        if not p.is_file() or p.suffix.lower() not in exts:
+            continue
+        if any(part in SKIP_DIRS for part in p.parts):
+            continue
+        rel = p.relative_to(root).as_posix()
+        if rel in changed:
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        seen += 1
+        for line in text.splitlines():
+            m = DEF_RE.match(line)
+            if m:
+                name = next(g for g in m.groups() if g)
+                existing.setdefault(_norm(name), rel)
+
+    hits = []
+    for (f, name), lineno in new.items():
+        other = existing.get(_norm(name))
+        if other and other != f:
+            hits.append({
+                "id": "DUP-01", "severity": "P1", "category": "重复实现",
+                "file": f, "line": lineno, "message": f"新增 {name} 与 {other} 的符号高度相似",
+                "why": "仓库里可能已有同类能力：候选集漏了「扩展现有」，或者两套实现会分叉",
+                "fix": f"先看 {other} 能否直接扩展；确实要新建就在 S3「一致性」里写明理由",
+            })
+    return hits
+
+
 def run_quality_scan(root: Path, base: str, files: list[str],
                      diff_text: str | None = None) -> dict:
     """跑完整套扫描，返回 {hits, stats}。"""
@@ -415,6 +490,7 @@ def run_quality_scan(root: Path, base: str, files: list[str],
     hits += scan_test_gap({f: [] for f in changed_all})
     hits += scan_oversized(added, root)
     hits += scan_long_functions(added)
+    hits += scan_duplicate_symbols(added, root)
 
     hits = _collapse_cli_output(hits)
 
