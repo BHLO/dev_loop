@@ -138,6 +138,10 @@ Judgment work (semantic impact, root cause, fix design) is driven by the playboo
 - **`quality` catches obvious defects only** (secrets, SQL concatenation, swallowed exceptions,
   debug leftovers, missing tests). Passing it does not mean the code is good.
 - **The risk score is a heuristic** for prioritisation, not a verdict on quality.
+- **Numbers on the acceptance sheet are not cross-checked.** The gate only requires a passing
+  `verify` report; whether each measured value is right is a human read.
+- **"Reuse" is certified by an anchor, not by semantics.** A candidate must name `file::function`
+  that exists; whether the change really extends it is still a human call.
 - **It won't edit your code.** S0, S1 and S3–S6 are read-only; only S2 and S6 touch code.
 
 ## Contributing

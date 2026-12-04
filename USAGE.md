@@ -43,6 +43,7 @@ python $DL check --root . --stage S0            # 改稿时反复自检，不登
 python $DL gate  --root . --stage S0 --files src/api/refund.py --doc .devloop/S0-需求澄清.md
 # 把 看板-S0.html 给用户看 → 用户确认后：
 python $DL gate  --root . --stage S0 --approve --note "需求和约束 K1-K4 都确认，按这个做"
+# 确认原话必须提到「约束」或 K 编号；确认后约束即冻结
 
 # S1 影响面与方案：先生成素材，再写方案（评价维度+候选打分、约束核对、架构图、改造清单）
 python $DL stage --root . --stage S1 --base HEAD
@@ -70,7 +71,8 @@ python $DL gate  --root . --stage S6 --skip --note "无缺陷"
 # S7 提交：出清单 → 用户过目 → 才执行
 python $DL verify --root . --cmd "python -m unittest discover -s tests"
 python $DL commit --root . --message "feat: 支持部分退款" --bump minor
-python $DL commit --root . --message "feat: 支持部分退款" --apply --tag v1.2.0 --push
+python $DL commit --root . --message "feat: 支持部分退款" \
+  --apply --rollback "revert 本提交；迁移 0031 执行 DOWN" --tag v1.2.0 --push
 ```
 
 每步的产物都在 `.devloop/`，`gate` 会自动生成 `看板.html` 和 `看板-<阶段>.html`——**给用户看页面，不要贴 Markdown 源码**。
@@ -150,7 +152,7 @@ python $DL split --root . --verify --cmd "npm test"
 | `state` | 阶段状态：设置/开新一轮/加或关未闭环项 | `--set S3`、`--round "需求"`、`--add "C1 \| 文件 \| 动作 \| 理由"`、`--close C1` |
 | `stage` | 一条命令跑完某阶段的分析与登记 | `--stage S0..S7`、`--base`、`--files`、`--log` |
 | `check` | 只校验报告是否达标，不登记 | `--stage` |
-| `gate` | 登记 / 确认 / 退回 / 标记不适用 | `--files`、`--doc`、`--approve`、`--skip`、`--revise`、`--note`、`--show` |
+| `gate` | 登记 / 确认 / 退回 / 标记不适用 | `--files`、`--doc`、`--approve`、`--skip`、`--revise`、`--note`、`--show`、`--user-said "用户原话"` |
 | `report` | 渲染看板 | `--focus S1`（单阶段）、`--history` |
 | `resume` | 跨会话续跑 | `--root`、`--all` |
 | `split` | 拆并行车道 / 事后对账 | `--max`、`--check`、`--verify`、`--allow`、`--cmd`、`--timeout` |
@@ -163,7 +165,7 @@ python $DL split --root . --verify --cmd "npm test"
 | `baseline` | 文档基线：记录或复核 | `--files`、`--check` |
 | `graph` | 改造清单依赖图 | `--files` |
 | `verify` | 跑测试 + 生成自测清单 | `--cmd`、`--timeout`、`--dry-run` |
-| `commit` | 出提交清单；`--apply` 才真提交 | `--message`、`--bump`、`--tag`、`--push` |
+| `commit` | 出提交清单；`--apply` 才真提交 | `--message`、`--bump`、`--tag`、`--push`、`--rollback "怎么退"` |
 | `install-hook` | 装 commit-msg 钩子 | `--root` |
 
 所有命令都支持 `--root`，默认当前目录。
@@ -178,6 +180,7 @@ python $DL split --root . --verify --cmd "npm test"
 S0-需求澄清.md       S1-影响面与方案.md  S2-实现.md         S3-变更审计.md
 S4-文档同步.md       S5-健康检查.md      S6-缺陷定位.md     S7-提交清单.md
 影响面.md            依赖图.md/.mmd      静态盲区.md        实现质量.md
+约束基线.json        约束快照（确认时冻结，改它要用户开口）
 UI质量.md            敏感文件预检.md     代码对账.md        文档对账.md
 文档漂移.md          文档基线.md         基线复核.md        验证报告.md
 S1-架构图.svg        回执/               归档/第NN轮/
@@ -194,15 +197,16 @@ S1-架构图.svg        回执/               归档/第NN轮/
 | 门 | 必须有 | 会被拒的典型情况 |
 |---|---|---|
 | S0 | 需求原话、≥4 行问答、约束清单、四列验收 | 答案写「待定/待填」；AC 没反例或只有空话；硬约束被降级 |
-| S1 | 评价维度、候选打分、约束核对、架构图、改造清单、成立条件、风险 | 权重不闭合；采纳非最高分；候选缺一类；改造点挂不上 AC；跨端没写契约 |
-| S2 | 映射表、测试结果、用户验收单 | 测试文件不存在；红绿雷同；断言没命中期望值；验收单漏 AC；未验没写处置 |
+| S1 | 评价维度、候选打分、约束核对、架构图、改造清单、成立条件、风险 | 权重不闭合；采纳非最高分；候选缺一类；说复用没写 `文件::函数`；改造点挂不上 AC；跨端没写契约 |
+| S2 | 映射表、测试结果、用户验收单、验证报告 | 测试文件不存在；红绿雷同；断言没命中期望值；没跑 verify；验收单漏 AC；未验没写处置 |
 | S3 | 漏改 / 越界 / 实现质量 | 手写报告凑不出这三节 |
 | S4 | 文档三分类 ≥1 | 只写「建议补充文档」 |
 | S5 | 问题清单 | 泛泛建议、无定位 |
 | S6 | 根因 + 修复方案 | 跳过证据直接给修复 |
-| S7 | 提交清单 | 没给用户过目就 `--apply` |
+| S7 | 提交清单 + 回滚方式 | 没给用户过目就 `--apply`；有验收链却没写 `--rollback`；AC 未通过且未接受 |
 
-**阶段不能跳**：`state --set` 会检查 S0 到上一级整条链；报告确认后被改过，指纹失效，要重新登记。
+**阶段不能跳**：`gate` 和 `state` 都会检查前置阶段；报告确认后被改过，指纹失效，要重新登记。
+确认记录被手改（`pending→approved`）会对不上确认凭证，进入下一阶段时被拒。
 
 ---
 
@@ -272,4 +276,7 @@ python $DL --version
 ```
 
 升级包解压覆盖即可，`.devloop/` 里的历史会自动迁移（旧英文产物名 → 中文名，旧确认记录 schema 自动后移）。
+
+> 1.17.0 起：旧确认记录没有确认凭证，进入下一阶段时会被要求**重新让用户确认一次**；
+> 旧项目也没有约束基线，做 S1 前需要重新确认一次 S0。
 `SKILL.md` 末尾有版本变更摘要，`CHANGELOG.md` 有完整记录。
