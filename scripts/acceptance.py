@@ -364,11 +364,19 @@ def check_s1(s1: str, s0: str, root: Path | None = None) -> list[str]:
     # 改造点必须挂到 AC 或约束：挂不上就是镀金
     ah, arows = table(section(s1, "改造清单"))
     ac_ids = {a["id"] for a in ac_rows(s0)}
+    sup_idx = col(ah, "支撑")
+    if ah and sup_idx is None:
+        # 缺列和「挂不上 AC」是两件事：按名字找不到列时，下面每行都会报成后者，
+        # 把人引去删改造点、回 S0 补 AC，真正该做的是把表头改回来
+        problems.append("改造清单缺「支撑」列：表头要有一列叫「支撑」，值填 AC/K 编号；"
+                        "没有这一列就判不了改造点是否超出验收范围")
     for r in arows:
         item = get(r, col(ah, "编号")) or get(r, 0)
         if not item or item.startswith("（"):
             continue
-        support = get(r, col(ah, "支撑"))
+        if sup_idx is None:
+            continue        # 列都没有，逐行再报一遍「挂不到 AC」只会把话带偏
+        support = get(r, sup_idx)
         if not re.search(r"AC\d+|K\d+", support):
             problems.append(f"改造点 {item}：挂不到任何 AC 或约束，属于超出验收范围——"
                             "要么删掉，要么回 S0 补一条验收标准")

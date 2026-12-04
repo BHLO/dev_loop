@@ -48,7 +48,7 @@ import acceptance  # noqa: E402  验收标准 / 最优解论证 / 约束对账
 import report as report_mod
 import diagram as diagram_mod  # noqa: E402  Markdown → HTML 报告
 
-VERSION = "1.17.0"
+VERSION = "1.17.1"
 STATE_DIR = ".devloop"
 MAX_FILE_BYTES = 1_200_000
 MAX_FILES = 60000
@@ -1908,7 +1908,7 @@ REQUIRED_SECTIONS = {
     "S1": [("技术路线", ("技术路线", "方案选型", "选型对比", "候选对比"), {"min_items": 2}),
            ("实现流程", ("实现流程", "执行步骤", "实施步骤"), {"min_items": 1}),
            ("架构图", ("架构图",), {"must_contain": "```mermaid"}),
-           ("改造清单", ("改造清单",), {"min_items": 1}),
+           ("改造清单", ("改造清单",), {"min_items": 1, "columns": ("文件", "动作")}),
            # 动态调用那一类静态查不到，必须在方案里交代怎么兜
            ("静态盲区", ("盲区", "静态分析"), {}),
            ("实现约束", ("实现约束", "编码约束", "质量要求"), {})],
@@ -2071,6 +2071,24 @@ def check_doc_sections(stage: str, text: str) -> list[str]:
             got = count_items(body)
             if got < need:
                 problems.append(f"{label}（只有 {got} 条，至少 {need} 条）")
+        # 结构校验：光数行数是挡不住格式漂移的——表头改名、整表多一列、
+        # 某行少一格，行数全都还在，下游按列取值的解析器却已经错位
+        need_cols = rule.get("columns")
+        if need_cols:
+            head, rows = table_rows(body)
+            if not head:
+                problems.append(f"{label}（小节里没有表格）")
+                continue
+            lost = [c for c in need_cols if _cell_col(head, c) is None]
+            if lost:
+                problems.append(f"{label}（表头缺列：{'、'.join(lost)}；"
+                                f"实际表头：{' | '.join(head)}）")
+            bad = [(i, len(r)) for i, r in enumerate(rows, 1) if len(r) != len(head)]
+            if bad:
+                i, n = bad[0]
+                more = f" 等 {len(bad)} 行" if len(bad) > 1 else ""
+                problems.append(f"{label}（第 {i} 行 {n} 列、表头 {len(head)} 列{more}——"
+                                "整表列数必须与表头一致，单元格内的 | 要写成 \\|）")
     return problems
 
 
@@ -3272,11 +3290,32 @@ def lane_hint(path: str) -> str:
     return "其它"
 
 
+PATH_MARKER_RE = re.compile(r"[（(]\s*(?:新|改|增|删|新增|修改|删除|重命名)\s*[)）]")
+# 改造清单里「文件路径」那一列可能的表头写法（按表头定位，不按位置）
+PLAN_HEAD_KEYS = ("文件", "路径", "位置", "改动")
+# 表头词汇表：用来判断「第一行到底是表头还是数据」，加列 / 改列名都还能认出来
+PLAN_HEAD_WORD_RE = re.compile(
+    r"(编号|序号|id|no\.?|#|文件.*|路径.*|位置.*|改动.*|动作|操作|类型|改造理由|理由|"
+    r"依据|支撑|模块|层|说明)", re.I)
+
+
 def _clean_path(raw: str) -> str:
-    s = raw.strip().strip("`").strip()
-    s = re.sub(r":\d+(-\d+)?$", "", s)          # 去掉 :行号
-    s = s.replace("（新）", "").replace("(新)", "").replace("（改）", "").replace("(改)", "")
-    return s.strip()
+    """把表格里一格还原成纯路径。
+
+    清洗必须收敛式做：`` `x/a.py`（新） `` 的反引号不在尾部，先剥反引号就剥不动，
+    等「（新）」删掉之后反引号才跑到尾部——单趟顺序替换会留下 `x/a.py`` 这种脏值，
+    下游拿它去对账就是「漏改 + 越界」各一条。
+    """
+    s = (raw or "").strip()
+    for _ in range(3):
+        before = s
+        s = s.strip().strip("`").strip()
+        s = re.sub(r"^[*_]{1,3}|[*_]{1,3}$", "", s).strip()   # **加粗** / _斜体_
+        s = PATH_MARKER_RE.sub("", s).strip()                  # （新）(新)（改）…
+        s = re.sub(r":\d+(-\d+)?$", "", s).strip()             # 去掉 :行号
+        if s == before:
+            break
+    return s.strip("`").strip()
 
 
 def _split_paths(raw: str) -> list[str]:
@@ -3324,19 +3363,27 @@ def planned_files(root: Path) -> list[dict]:
     s1 = root / STATE_DIR / DEFAULT_DOC["S1"]
     if s1.exists():
         body = section_body(read_text(s1), ("改造清单",))
+        head: list[str] = []
         for line in body.splitlines():
             if not line.strip().startswith("|") or TABLE_SEP_RE.match(line.strip()):
                 continue
             cells = [c.strip() for c in line.strip().strip("|").split("|")]
             if len(cells) < 2 or line.strip().replace("|", "").strip().startswith("-"):
                 continue
-            # 表头也是以 | 开头的「数据行」：`| 编号 | 文件:行 | 动作 | 理由 |`
-            # 不排掉的话，「文件:行」会被当成一个计划文件，split 永远少改一个
-            head = cells[0].strip("*_ ")
-            if re.fullmatch(r"(编号|序号|id|no\.?|#)", head, re.I) or \
-                    _clean_path(cells[1]) in ("文件", "文件:行", "文件位置", "路径", "改动"):
+            # 列位置必须按表头算：清单加一列（端 / 依据 / 支撑）就整列表偏移，
+            # 写死 cells[1] 会把「端」当成文件路径，split 只拆出 1 个假文件
+            if not head:
+                if any(PLAN_HEAD_WORD_RE.fullmatch(c.strip("*_ `")) for c in cells):
+                    head = cells
+                    continue
+                head = []           # 没有表头的裸表：退回旧位置（第 2 列文件、第 3 列动作）
+            pi = _cell_col(head, *PLAN_HEAD_KEYS) if head else None
+            ai = _cell_col(head, "动作", "操作", "类型") if head else None
+            pi = 1 if pi is None else pi
+            ai = 2 if ai is None else ai
+            if pi >= len(cells):
                 continue
-            add(cells[1], cells[2] if len(cells) > 2 else "", "S1")
+            add(cells[pi], cells[ai] if ai < len(cells) else "", "S1")
 
     impact = root / STATE_DIR / "影响面.json"
     if impact.exists():
@@ -4116,9 +4163,11 @@ def _compose_s2(root: Path, out_dir: Path, base: str) -> tuple[str, list[str]]:
     s1_text = stage_doc_text(root, gates, "S1")
     changed = changed_files_now(root, base)
     planned = set()
-    _, rows = acceptance.table(acceptance.section(s1_text, "改造清单"))
+    th, rows = acceptance.table(acceptance.section(s1_text, "改造清单"))
+    pcol = acceptance.col(th, *PLAN_HEAD_KEYS) if th else None
     for r in rows:
-        m = re.search(r"([\w./-]+\.\w{1,5})", acceptance.get(r, 1))
+        m = re.search(r"([\w./-]+\.\w{1,5})",
+                      acceptance.get(r, pcol if pcol is not None else 1))
         if m:
             planned.add(m.group(1).replace("\\", "/"))
     parts += ["## 与选定方案的一致性", "",

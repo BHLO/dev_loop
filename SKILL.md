@@ -1,6 +1,6 @@
 ---
 name: dev-loop
-version: 1.17.0
+version: 1.17.1
 display_name: 研发闭环
 display_name_en: Dev Loop
 description: 研发闭环总控。用户提新需求、要评估影响面、按方案实现（TDD）、判断改全没改全、查代码健康度、同步文档、或贴报错要定位时使用。八阶段：需求澄清 → 最优方案 → TDD 实现 → 变更审计 → 文档同步 → 健康检查 → 缺陷定位 → 提交；每阶段都要你确认。
